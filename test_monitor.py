@@ -17,11 +17,32 @@ class TestMonitor(unittest.TestCase):
     def test_reject(self):
         with self.assertRaises(ValueError):monitor.import_sales("project,channel,date,orders,revenue_uzs\nStore,unknown,2026-12-01,2,100")
     def test_transition(self):
-        with patch.object(monitor,"telegram") as tg:
+        with patch.object(monitor,"telegram_configured",return_value=True), patch.object(monitor,"telegram",return_value=True) as tg:
             monitor.record("Store","API","error","bad")
             monitor.record("Store","API","error","bad")
             monitor.record("Store","API","ok","good")
             self.assertEqual(tg.call_count,2)
+    def test_retry_failed_alert(self):
+        with patch.object(monitor,"telegram_configured",return_value=True), patch.object(monitor,"telegram",side_effect=[False,True,True]) as tg:
+            monitor.record("Store","API","error","bad")
+            self.assertEqual(monitor.status()["alerts_pending"],1)
+            monitor.record("Store","API","error","bad again")
+            self.assertEqual(tg.call_args_list[0],tg.call_args_list[1])
+            self.assertEqual(monitor.status()["alerts_pending"],0)
+            monitor.record("Store","API","error","bad again")
+            monitor.record("Store","API","ok","good")
+            monitor.record("Store","API","ok","good")
+            self.assertEqual(tg.call_count,3)
+            self.assertTrue(tg.call_args_list[2].args[0].startswith("✅ Tiklandi"))
+    def test_pending_outage_before_recovery(self):
+        with patch.object(monitor,"telegram_configured",return_value=True), patch.object(monitor,"telegram",side_effect=[False,False,True,True]) as tg:
+            monitor.record("Store","API","error","bad")
+            monitor.record("Store","API","ok","good")
+            self.assertEqual(monitor.status()["alerts_pending"],2)
+            monitor.record("Store","API","ok","good")
+            self.assertEqual(tg.call_args_list[0],tg.call_args_list[2])
+            self.assertTrue(tg.call_args_list[3].args[0].startswith("✅ Tiklandi"))
+            self.assertEqual(monitor.status()["alerts_pending"],0)
     def test_check(self):
         with patch.object(monitor,"request",return_value=(200,b"ok")):
             monitor.check_once()
