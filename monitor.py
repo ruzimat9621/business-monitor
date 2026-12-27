@@ -10,6 +10,7 @@ TZ = ZoneInfo("Asia/Tashkent")
 DB = Path(os.getenv("BUSINESS_DB", "data/monitor.sqlite"))
 CONFIG = Path(os.getenv("BUSINESS_CONFIG", "config.json"))
 LOCK = threading.Lock()
+ALERT_LOCK = threading.Lock()
 
 def now():
     return dt.datetime.now(TZ).isoformat(timespec="seconds")
@@ -23,6 +24,7 @@ def db():
     conn.row_factory = sqlite3.Row
     conn.execute("CREATE TABLE IF NOT EXISTS checks (project TEXT, name TEXT, status TEXT, detail TEXT, checked TEXT, PRIMARY KEY(project,name))")
     conn.execute("CREATE TABLE IF NOT EXISTS metrics (project TEXT, channel TEXT, day TEXT, metric TEXT, value REAL, currency TEXT NOT NULL DEFAULT '', PRIMARY KEY(project,channel,day,metric,currency))")
+    conn.execute("CREATE TABLE IF NOT EXISTS alert_outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, name TEXT NOT NULL, message TEXT NOT NULL)")
     return conn
 
 def request(url, data=None, headers=None):
@@ -42,12 +44,31 @@ def telegram(message):
     except Exception:
         return False
 
+def telegram_configured():
+    return bool(os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID"))
+
+def flush_alerts(project, name):
+    """Keep pending transitions until Telegram confirms delivery, in order."""
+    if not telegram_configured():
+        return
+    with ALERT_LOCK:
+        while True:
+            with db() as conn:
+                pending = conn.execute("SELECT id,message FROM alert_outbox WHERE project=? AND name=? ORDER BY id LIMIT 1", (project,name)).fetchone()
+            if pending is None or not telegram(pending["message"]):
+                return
+            with db() as conn:
+                conn.execute("DELETE FROM alert_outbox WHERE id=?", (pending["id"],))
+
 def record(project, name, status, detail, notify=True):
     with db() as conn:
         old = conn.execute("SELECT status FROM checks WHERE project=? AND name=?", (project,name)).fetchone()
-        conn.execute("INSERT OR REPLACE INTO checks VALUES (?,?,?,?,?)", (project,name,status,detail,now()))
-    if notify and ((status=="error" and (not old or old["status"]!="error")) or (status=="ok" and old and old["status"]=="error")):
-        telegram(("⚠️ Muammo" if status=="error" else "✅ Tiklandi")+f": {project} / {name}\n{detail}")
+        checked = now()
+        conn.execute("INSERT OR REPLACE INTO checks VALUES (?,?,?,?,?)", (project,name,status,detail,checked))
+        if notify and telegram_configured() and ((status=="error" and (not old or old["status"]!="error")) or (status=="ok" and old and old["status"]=="error")):
+            message = ("⚠️ Muammo" if status=="error" else "✅ Tiklandi")+f": {project} / {name}\n{detail}\n{checked}"
+            conn.execute("INSERT INTO alert_outbox(project,name,message) VALUES (?,?,?)", (project,name,message))
+    flush_alerts(project,name)
 
 def metric(project, channel, day, key, value, currency=""):
     with db() as conn:
@@ -131,7 +152,8 @@ def status():
     with db() as conn:
         checks=[dict(r) for r in conn.execute("SELECT * FROM checks ORDER BY project,name")]
         metrics=[dict(r) for r in conn.execute("SELECT * FROM metrics WHERE day>=? ORDER BY day DESC,project,channel,metric",( (dt.datetime.now(TZ).date()-dt.timedelta(days=30)).isoformat(),))]
-    return {"projects":[{"name":p["name"],"channels":p.get("sales_channels",[])} for p in config().get("projects",[])],"checks":checks,"metrics":metrics,"telegram_configured":bool(os.getenv("TELEGRAM_BOT_TOKEN") and os.getenv("TELEGRAM_CHAT_ID")),"generated":now()}
+        pending = conn.execute("SELECT COUNT(*) FROM alert_outbox").fetchone()[0]
+    return {"projects":[{"name":p["name"],"channels":p.get("sales_channels",[])} for p in config().get("projects",[])],"checks":checks,"metrics":metrics,"telegram_configured":telegram_configured(),"alerts_pending":pending,"generated":now()}
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
