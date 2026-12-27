@@ -1,0 +1,6 @@
+{
+  "projects": [
+    {"name": "Example store", "checks": [{"name": "Website", "url": "https://example.com/"}], "instagram_id": "", "ad_account_id": "", "telegram_token_env": "", "daily_reels_target": 1, "reels_deadline_hour": 21, "sales_channels": ["Instagram", "Telegram", "Marketplace"]}
+  ],
+  "interval_seconds": 900
+}
